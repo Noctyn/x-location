@@ -6,7 +6,7 @@
 // @supportURL   https://github.com/Noctyn/x-location/issues
 // @updateURL    https://raw.githubusercontent.com/Noctyn/x-location/main/x-location.user.js
 // @downloadURL  https://raw.githubusercontent.com/Noctyn/x-location/main/x-location.user.js
-// @version      0.44
+// @version      0.45
 // @description  悬浮资料卡（HoverCard）用户名下方与推文 / 引用推文时间戳旁，以原生风格徽章显示「账号所在地 / App Store 区域」
 // @author       Noctyn
 // @license      MIT
@@ -39,14 +39,17 @@
     // 默认 query ID；失效（400/404）时脚本会尝试从 X 的前端 bundle 中自动发现新的
     const DEFAULT_QUERY_ID = 'zs_jFPFT78rBpXv9Z3U2YQ';
     const QUERY_ID_KEY = 'xLocQueryId_v1';
-    const QUERY_ID_RECHECK = 30 * 60 * 1000;   // 两次自动发现之间的最短间隔
-    const DISCOVER_CONCURRENCY = 4;            // 自动发现时并发扫描的 bundle 数
-    const DISCOVER_MAX_BUNDLES = 16;
+    const QUERY_ID_RECHECK = 30 * 60 * 1000;      // 上次成功发现后，两次自动发现之间的最短间隔
+    const QUERY_ID_RECHECK_MISS = 5 * 60 * 1000;  // 上次未找到时的重试间隔
+    const QUERY_ID_RECHECK_FLOOR = 15 * 1000;     // 页面新增懒加载 bundle 时的最短重扫间隔
+    const DISCOVER_CONCURRENCY = 4;               // 自动发现时并发扫描的 bundle 数
+    const DISCOVER_MAX_BUNDLES = 32;
 
     const AUTH_BEARER =
         'Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA';
 
     const CACHE_KEY = 'xLocCache_v1';
+    const BACKOFF_KEY = 'xLocBackoff_v1';
     const CACHE_TTL = 3 * 24 * 3600 * 1000;      // 有数据的结果缓存 3 天（所在地很少变）
     const CACHE_TTL_EMPTY = 12 * 3600 * 1000;    // 无数据的结果缓存 12 小时
     const CACHE_MAX_ENTRIES = 1000;              // 持久化缓存上限
@@ -61,6 +64,7 @@
     const PACE_BELOW = 0.5;                      // 剩余配额低于上限的这个比例后，推文请求开始放慢
     const TWEET_PACE_MAX = 20 * 1000;            // 放慢后两次请求的最大间隔
     const HOVER_DELAY = 300;                     // 卡片出现后延迟多久才发请求（毫秒）
+    const HOVER_SKEL_DELAY = 100;                // 悬停多久后才展示骨架屏，避免快速划过闪烁
 
     const CARD_SEL = '[data-testid="HoverCard"]';
     const OWN_ATTR = 'data-x-location-hover-tag';
@@ -77,13 +81,18 @@
     const TWEET_RETRY_DELAY = 60 * 1000;     // 无数据 / 失败后的重试间隔
 
     const HANDLE_RE = /^@[A-Za-z0-9_]{1,15}$/;
+    const RESERVED_PATHS = new Set([
+        'i', 'home', 'explore', 'notifications', 'messages', 'search', 'compose',
+        'settings', 'hashtag', 'intent', 'login', 'logout', 'signup', 'tos',
+        'privacy', 'jobs', 'lists', 'bookmarks', 'communities', 'premium', 'grok',
+    ]);
 
     // 设置：'1' = 开启，'0' = 关闭；未设置时使用默认值
     const HOVER_KEY = 'xLocHover_v1';        // 悬浮资料卡显示属地，默认开启
     const TIMELINE_KEY = 'xLocTimeline_v1';  // 时间线推文显示属地，默认关闭
 
     const DEBUG = false;
-    const LOG_RATE_LIMIT = true;             // 调试用：每次请求后输出响应头里的限流配额，改成 false 关闭
+    const LOG_RATE_LIMIT = false;            // 调试用：每次请求后输出响应头里的限流配额，改成 true 开启
 
     function log(...args) {
         if (DEBUG) console.log('[X-AccountLocation]', ...args);
@@ -250,30 +259,20 @@
     const flagEmoji = (code) =>
         String.fromCodePoint(...[...code].map((c) => 0x1f1a5 + c.charCodeAt(0)));
 
-    // Windows 的浏览器不渲染国旗 emoji（会显示成 "JP" 字母），用 canvas 检测并降级
-    let flagSupport = null;
-    function flagSupported() {
-        if (flagSupport !== null) return flagSupport;
-        try {
-            const c = document.createElement('canvas');
-            c.width = 32;
-            c.height = 16;
-            const ctx = c.getContext('2d', { willReadFrequently: true });
-            ctx.textBaseline = 'top';
-            ctx.font = '14px sans-serif';
-            ctx.fillText(flagEmoji('JP'), 0, 0);
-            const d = ctx.getImageData(0, 0, 32, 16).data;
-            flagSupport = false;
-            for (let i = 0; i < d.length; i += 4) {
-                if (d[i + 3] && (d[i] !== d[i + 1] || d[i + 1] !== d[i + 2])) {
-                    flagSupport = true;
-                    break;
-                }
-            }
-        } catch (e) {
-            flagSupport = false;
-        }
-        return flagSupport;
+    // 使用 X 官方 Twemoji SVG 渲染国旗，避免 Windows 等系统不支持国旗 emoji 而退化成字母
+    const flagSvgUrl = (code) =>
+        'https://abs-0.twimg.com/emoji/v2/svg/' +
+        [...code.toUpperCase()].map((c) => (0x1f1a5 + c.charCodeAt(0)).toString(16)).join('-') +
+        '.svg';
+
+    function makeFlagImg(code, cls) {
+        const img = document.createElement('img');
+        img.className = cls;
+        img.src = flagSvgUrl(code);
+        img.decoding = 'async';
+        img.draggable = false;
+        img.referrerPolicy = 'no-referrer';
+        return img;
     }
 
     /*****************************************************************
@@ -343,9 +342,22 @@
 
     const locationCache = new Map();     // key -> { v, t }
     const inFlightRequests = new Map();  // key -> Promise
-    const errorUntil = new Map();        // key -> 冷却截止时间
-    const errorCount = new Map();        // key -> 连续失败次数（用于指数冷却）
-    let globalBackoffUntil = 0;
+    const errorState = new Map();        // key -> { until, count }
+
+    function loadGlobalBackoff() {
+        try {
+            const until = Number(localStorage.getItem(BACKOFF_KEY));
+            const now = Date.now();
+            if (Number.isFinite(until) && until > now && until < now + 24 * 3600 * 1000) {
+                return until;
+            }
+        } catch (e) {
+            // ignore
+        }
+        return 0;
+    }
+
+    let globalBackoffUntil = loadGlobalBackoff();
     let failStreak = 0;                  // 连续失败次数（任一成功响应后清零）
     let streakBackoffs = 0;              // 已触发的整体退避次数（成功后清零）
     let rateLimit = 0;                   // 最近一次响应里的配额上限 / 剩余 / 重置时间
@@ -353,10 +365,17 @@
     let rateResetAt = 0;
 
     // 进入全局退避。这类事件很少见，所以始终在控制台打一行，方便排查「为什么没有徽章」
-    function backoffFor(reason, until) {
+    function backoffFor(reason, until, fromStorage = false) {
         if (until <= globalBackoffUntil) return;
         globalBackoffUntil = until;
         console.info(`[X-AccountLocation] 暂停请求（${reason}），恢复时间 ${new Date(until).toLocaleTimeString()}`);
+        if (!fromStorage) {
+            try {
+                localStorage.setItem(BACKOFF_KEY, String(until));
+            } catch (e) {
+                // ignore
+            }
+        }
     }
 
     // 单个账号返回 400 / 403 / 404 很常见（已删除、屏蔽了你、受限等），
@@ -406,15 +425,27 @@
             for (const [k, entry] of locationCache) {
                 if (!isFresh(entry, now)) locationCache.delete(k);
             }
-            for (const [k, until] of errorUntil) {
-                if (until <= now) errorUntil.delete(k);
+            for (const [k, st] of errorState) {
+                if (st.until + ERROR_COOLDOWN_MAX <= now) errorState.delete(k);
             }
             if (locationCache.size > CACHE_MAX_ENTRIES) {
                 const sorted = [...locationCache.entries()].sort((a, b) => a[1].t - b[1].t);
                 const drop = locationCache.size - CACHE_MAX_ENTRIES;
                 for (let i = 0; i < drop; i++) locationCache.delete(sorted[i][0]);
             }
-            localStorage.setItem(CACHE_KEY, JSON.stringify(Object.fromEntries(locationCache)));
+            try {
+                localStorage.setItem(CACHE_KEY, JSON.stringify(Object.fromEntries(locationCache)));
+            } catch (err) {
+                // 配额满时淘汰最旧的一半条目后重试一次
+                if (locationCache.size > 50) {
+                    const sorted = [...locationCache.entries()].sort((a, b) => a[1].t - b[1].t);
+                    const drop = Math.floor(locationCache.size / 2);
+                    for (let i = 0; i < drop; i++) locationCache.delete(sorted[i][0]);
+                    localStorage.setItem(CACHE_KEY, JSON.stringify(Object.fromEntries(locationCache)));
+                } else {
+                    throw err;
+                }
+            }
         } catch (err) {
             // 存储已满或被禁用时静默忽略
         }
@@ -444,7 +475,7 @@
 
     // 该用户当前最早可以再次请求的时间（全局退避 / 单用户冷却）
     function blockedUntil(key) {
-        return Math.max(globalBackoffUntil, errorUntil.get(key) || 0);
+        return Math.max(globalBackoffUntil, errorState.get(key)?.until || 0);
     }
 
     /*****************************************************************
@@ -465,11 +496,13 @@
     let queryId = loadQueryId();
     let discovering = null;
     let lastDiscoverAt = 0;
+    let lastDiscoverStatus = 'none';
+    let lastDiscoverUrlCount = 0;
 
     // 多路并发扫描 bundle，命中即停
     async function scanBundlesForQueryId(urls) {
-        const reBefore = new RegExp(`queryId:"([\\w-]+)",operationName:"${OPERATION}"`);
-        const reAfter = new RegExp(`operationName:"${OPERATION}",[^}]{0,80}?queryId:"([\\w-]+)"`);
+        const reBefore = new RegExp(`["']?queryId["']?\\s*:\\s*["']([\\w-]+)["']\\s*,\\s*["']?operationName["']?\\s*:\\s*["']${OPERATION}["']`);
+        const reAfter = new RegExp(`["']?operationName["']?\\s*:\\s*["']${OPERATION}["'][^}]{0,120}?["']?queryId["']?\\s*:\\s*["']([\\w-]+)["']`);
 
         let next = 0;
         let found = null;
@@ -491,32 +524,44 @@
         return found;
     }
 
+    function collectBundleUrls() {
+        const urls = [
+            ...new Set([
+                ...Array.from(document.scripts, (s) => s.src),
+                ...performance.getEntriesByType('resource').map((r) => r.name),
+            ]),
+        ].filter((u) => /abs\.twimg\.com\/responsive-web\/client-web[^?#]*\.js$/.test(u));
+
+        // main / api 包最可能包含，优先扫描
+        const weight = (u) => (/\/(?:main|api)\./.test(u) ? 1 : 0);
+        urls.sort((a, b) => weight(b) - weight(a));
+        return urls;
+    }
+
     // 返回 { status: 'found' | 'none' | 'throttled', id }
     function discoverQueryId() {
         if (discovering) return discovering;
-        if (Date.now() - lastDiscoverAt < QUERY_ID_RECHECK) {
+        const urls = collectBundleUrls();
+        const now = Date.now();
+        const elapsed = now - lastDiscoverAt;
+        const minGap =
+            lastDiscoverStatus === 'none'
+                ? (urls.length > lastDiscoverUrlCount ? QUERY_ID_RECHECK_FLOOR : QUERY_ID_RECHECK_MISS)
+                : QUERY_ID_RECHECK;
+        if (elapsed < minGap) {
             return Promise.resolve({ status: 'throttled', id: null });
         }
-        lastDiscoverAt = Date.now();
+        lastDiscoverAt = now;
+        lastDiscoverUrlCount = urls.length;
 
         discovering = (async () => {
             let id = null;
             try {
-                const urls = [
-                    ...new Set([
-                        ...Array.from(document.scripts, (s) => s.src),
-                        ...performance.getEntriesByType('resource').map((r) => r.name),
-                    ]),
-                ].filter((u) => /abs\.twimg\.com\/responsive-web\/client-web[^?#]*\.js$/.test(u));
-
-                // main / api 包最可能包含，优先扫描
-                const weight = (u) => (/\/(?:main|api)\./.test(u) ? 1 : 0);
-                urls.sort((a, b) => weight(b) - weight(a));
-
                 id = await scanBundlesForQueryId(urls.slice(0, DISCOVER_MAX_BUNDLES));
             } catch (e) {
                 log('自动发现 query ID 失败:', e);
             }
+            lastDiscoverStatus = id ? 'found' : 'none';
             return id ? { status: 'found', id } : { status: 'none', id: null };
         })().finally(() => {
             discovering = null;
@@ -583,7 +628,7 @@
             log('全局退避中，跳过请求:', screenName);
             return null;
         }
-        if (now < (errorUntil.get(key) || 0)) {
+        if (now < (errorState.get(key)?.until || 0)) {
             log('该用户处于失败冷却期，跳过请求:', screenName);
             return null;
         }
@@ -591,17 +636,20 @@
         log('请求', OPERATION, screenName);
 
         const promise = (async () => {
+            let skipUserCooldown = false;
             try {
                 const res = await requestAbout(screenName);
                 logRateLimit(res, screenName);
 
                 if (res.status === 429) {
+                    skipUserCooldown = true;
                     const reset = Number(res.headers.get('x-rate-limit-reset')) * 1000;
                     backoffFor('HTTP 429 限流', reset > Date.now() ? reset : Date.now() + DEFAULT_BACKOFF);
                     throw new Error('HTTP 429');
                 }
                 if (res.status === 401) {
                     // 登录态失效，对所有用户都一样
+                    skipUserCooldown = true;
                     backoffFor('HTTP 401 登录态失效', Date.now() + AUTH_BACKOFF);
                     throw new Error('HTTP 401');
                 }
@@ -614,7 +662,7 @@
 
                 failStreak = 0;
                 streakBackoffs = 0;
-                errorCount.delete(key);
+                errorState.delete(key);
 
                 // 根据剩余配额提前减速，而不是等撞上 429
                 const limit = Number(res.headers.get('x-rate-limit-limit'));
@@ -633,10 +681,16 @@
                 persistCache();
                 return loc;
             } catch (e) {
-                // 同一用户反复失败时冷却时间翻倍（1 → 2 → 4 … 分钟，上限 30 分钟），不再每分钟重试一次
-                const n = (errorCount.get(key) || 0) + 1;
-                errorCount.set(key, n);
-                errorUntil.set(key, Date.now() + Math.min(ERROR_COOLDOWN * 2 ** (n - 1), ERROR_COOLDOWN_MAX));
+                // 429/401/离线属于全局状态，不惩罚当前恰好被请求的账号
+                if (!skipUserCooldown && navigator.onLine !== false) {
+                    // 同一用户反复失败时冷却时间翻倍（1 → 2 → 4 … 分钟，上限 30 分钟），不再每分钟重试一次
+                    const prev = errorState.get(key);
+                    const n = (prev ? prev.count : 0) + 1;
+                    errorState.set(key, {
+                        count: n,
+                        until: Date.now() + Math.min(ERROR_COOLDOWN * 2 ** (n - 1), ERROR_COOLDOWN_MAX),
+                    });
+                }
                 throw e;
             } finally {
                 inFlightRequests.delete(key);
@@ -656,50 +710,49 @@
 
     const CSS_TEXT = `
 .xlt-root{
-  --xlt-warn:176,98,0;
-  --xlt-danger:224,36,94;
-  display:flex;flex-wrap:wrap;align-items:center;gap:6px;
-  box-sizing:border-box;max-width:100%;margin-top:8px;
+  --xlt-warn:176,106,16;
+  display:flex;flex-direction:column;align-items:flex-start;gap:4px;
+  box-sizing:border-box;max-width:100%;margin:10px 0 2px;
   -webkit-font-smoothing:antialiased;
-  animation:xlt-fade .2s ease-out both;
+  animation:xlt-fade .16s ease-out both;
 }
-.xlt-root[data-theme="dark"]{--xlt-warn:255,184,64;--xlt-danger:255,110,160}
+.xlt-root[data-theme="dark"]{--xlt-warn:232,174,72}
+
+.xlt-row{display:flex;align-items:center;gap:8px;max-width:100%;min-width:0}
 
 .xlt-chip{
-  --tone:var(--xlt-fg);
-  display:inline-flex;align-items:center;gap:6px;
-  box-sizing:border-box;height:26px;max-width:100%;padding:0 10px 0 7px;
-  border-radius:9999px;
-  font-size:12.5px;line-height:16px;font-weight:600;letter-spacing:.005em;white-space:nowrap;
-  color:rgb(var(--tone));
-  background:rgba(var(--tone),.07);
-  box-shadow:inset 0 0 0 1px rgba(var(--tone),.12);
+  display:inline-flex;align-items:center;gap:5px;
+  box-sizing:border-box;height:20px;max-width:100%;min-width:0;flex:0 1 auto;padding:0;
+  border-radius:4px;
+  font-size:13.5px;line-height:18px;font-weight:500;white-space:nowrap;
+  color:rgb(var(--xlt-fg));
+  background:none;box-shadow:none;
   cursor:default;user-select:text;
-  animation:xlt-pop .32s cubic-bezier(.2,.9,.25,1.15) both;
-  animation-delay:calc(var(--i,0) * 50ms);
-  transition:background-color .15s ease,box-shadow .15s ease;
 }
-.xlt-chip:not(.xlt-skel):hover{
-  background:rgba(var(--tone),.12);
-  box-shadow:inset 0 0 0 1px rgba(var(--tone),.22);
+.xlt-chip--muted,
+.xlt-chip--warn{height:18px;padding:0;font-size:12.5px;line-height:16px;font-weight:400;background:none}
+.xlt-chip--muted{color:rgb(var(--xlt-mute))}
+.xlt-chip--warn{color:rgb(var(--xlt-warn))}
+.xlt-chip--danger{
+  flex:none;height:18px;gap:3px;padding:0 5px;border-radius:4px;
+  font-size:11.5px;line-height:16px;font-weight:500;
+  color:rgb(var(--xlt-mute));background:rgba(var(--xlt-mute),.11);
 }
-.xlt-chip--muted{--tone:var(--xlt-mute);font-weight:500}
-.xlt-chip--warn{--tone:var(--xlt-warn)}
-.xlt-chip--danger{--tone:var(--xlt-danger)}
 
 .xlt-text{min-width:0;overflow:hidden;text-overflow:ellipsis}
-.xlt-sub{opacity:.72;font-weight:500}
+.xlt-sub{opacity:.8;font-weight:400}
 
-.xlt-ico{width:14px;height:14px;flex:none;display:block}
+.xlt-ico{width:14px;height:14px;flex:none;display:block;opacity:.88}
+.xlt-ico--fill{width:13px;height:13px}
+.xlt-chip--danger .xlt-ico{width:12px;height:12px;color:rgb(var(--xlt-warn));opacity:1}
 .xlt-flag{
-  flex:none;width:18px;text-align:center;font-size:15px;line-height:16px;
-  font-family:"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif;
+  flex:none;width:16px;height:16px;display:block;object-fit:contain;
   filter:drop-shadow(0 0 .5px rgba(0,0,0,.35));
 }
 .xlt-code{
   flex:none;padding:0 4px;border-radius:4px;
-  font:700 9.5px/14px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
-  letter-spacing:.03em;background:rgba(var(--tone),.14);
+  font:600 10px/15px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  letter-spacing:.02em;color:rgb(var(--xlt-mute));background:rgba(var(--xlt-mute),.14);
 }
 
 /* 推文时间戳旁：纯文本，完全跟随 X 原生元信息的字体与颜色 */
@@ -728,24 +781,19 @@
 }
 .xlt-tb > span{flex:none}
 .xlt-tb .xlt-tb-label{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
-.xlt-tb .xlt-tb-flag{
-  font-family:"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif!important;
-  font-size:.94em!important;
-  line-height:inherit!important;
-}
 .xlt-tb--warn > span{color:rgb(var(--xlt-warn))!important}
 
 .xlt-skel{
-  padding:0;box-shadow:none;
+  height:18px;padding:0;border-radius:4px;box-shadow:none;
   background:linear-gradient(100deg,rgba(var(--xlt-fg),.06) 30%,rgba(var(--xlt-fg),.14) 50%,rgba(var(--xlt-fg),.06) 70%);
   background-size:200% 100%;
   animation:xlt-shimmer 1.3s ease-in-out infinite;
 }
+.xlt-skel--sm{height:16px}
 
 .xlt-leaving{animation:xlt-leave .18s ease-in forwards}
 
 @keyframes xlt-fade{from{opacity:0}to{opacity:1}}
-@keyframes xlt-pop{from{opacity:0;transform:translateY(5px) scale(.94)}to{opacity:1;transform:none}}
 @keyframes xlt-shimmer{from{background-position:200% 0}to{background-position:-200% 0}}
 @keyframes xlt-leave{to{opacity:0;transform:translateY(-3px) scale(.97)}}
 
@@ -813,7 +861,7 @@
         const def = ICONS[name] || ICONS.globe;
         const svg = document.createElementNS(SVG_NS, 'svg');
         svg.setAttribute('viewBox', '0 0 24 24');
-        svg.setAttribute('class', 'xlt-ico');
+        svg.setAttribute('class', def.stroke ? 'xlt-ico' : 'xlt-ico xlt-ico--fill');
         svg.setAttribute('aria-hidden', 'true');
         if (def.stroke) {
             svg.setAttribute('fill', 'none');
@@ -833,17 +881,16 @@
     }
 
     function flagNode(code) {
-        if (code && flagSupported()) {
-            const s = document.createElement('span');
-            s.className = 'xlt-flag';
-            s.textContent = flagEmoji(code);
-            return s;
-        }
-        if (code) {
-            const s = document.createElement('span');
-            s.className = 'xlt-code';
-            s.textContent = code;
-            return s;
+        if (code && /^[A-Z]{2}$/i.test(code)) {
+            const img = makeFlagImg(code, 'xlt-flag');
+            img.alt = flagEmoji(code);
+            img.onerror = () => {
+                const fallback = document.createElement('span');
+                fallback.className = 'xlt-code';
+                fallback.textContent = code.toUpperCase();
+                img.replaceWith(fallback);
+            };
+            return img;
         }
         return makeIcon('globe');
     }
@@ -871,10 +918,17 @@
         return el;
     }
 
+    function parseRgb(colorStr, fallback) {
+        if (colorStr) {
+            const m = colorStr.match(/rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)/);
+            if (m) return [+m[1], +m[2], +m[3]];
+        }
+        return fallback;
+    }
+
     function readRgb(el, fallback) {
         try {
-            const m = getComputedStyle(el).color.match(/rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)/);
-            if (m) return [+m[1], +m[2], +m[3]];
+            return parseRgb(getComputedStyle(el).color, fallback);
         } catch (e) {
             // ignore
         }
@@ -906,36 +960,44 @@
         return root;
     }
 
-    function skeletonChip(width) {
+    function makeRow(...children) {
+        const row = document.createElement('div');
+        row.className = 'xlt-row';
+        row.append(...children);
+        return row;
+    }
+
+    function skeletonChip(width, sm = false) {
         const el = document.createElement('span');
-        el.className = 'xlt-chip xlt-skel';
+        el.className = sm ? 'xlt-chip xlt-skel xlt-skel--sm' : 'xlt-chip xlt-skel';
         el.style.width = `${width}px`;
         return el;
     }
 
     function renderSkeleton(root) {
-        root.replaceChildren(skeletonChip(116), skeletonChip(88));
+        root.replaceChildren(
+            makeRow(skeletonChip(96)),
+            makeRow(skeletonChip(112, true))
+        );
     }
 
     function renderInfo(root, info) {
-        const chips = [];
         const src = parseSource(info.appStoreRegion);
         const cCode = countryToCode(info.country);
         const rCode = src && src.region ? countryToCode(src.region) : null;
         const mismatch = !!(cCode && rCode && cCode !== rCode);
 
         // 1) 账号所在地
-        if (info.country) {
-            chips.push(
-                makeChip({
-                    icon: flagNode(cCode),
-                    text: info.country,
-                    title: t('basedIn', info.country),
-                })
-            );
-        }
+        const locChip = info.country
+            ? makeChip({
+                icon: flagNode(cCode),
+                text: info.country,
+                title: t('basedIn', info.country),
+            })
+            : null;
 
         // 2) 连接来源（App Store / Android / Web）；区域与所在地相同时不重复显示
+        let srcChip = null;
         if (src) {
             const sameRegion =
                 info.country && src.region &&
@@ -953,32 +1015,36 @@
                         src.kind === 'web' ? 'monitor' :
                             'globe';
 
-            chips.push(
-                makeChip({
-                    cls: mismatch ? 'xlt-chip--warn' : 'xlt-chip--muted',
-                    icon: makeIcon(icon),
-                    text: label,
-                    sub: showRegion ? src.region : '',
-                    title: t('source', src.raw) + (mismatch ? `\n${t('mismatch')}` : ''),
-                })
-            );
+            srcChip = makeChip({
+                cls: mismatch ? 'xlt-chip--warn' : 'xlt-chip--muted',
+                icon: makeIcon(icon),
+                text: label,
+                sub: showRegion ? src.region : '',
+                title: t('source', src.raw) + (mismatch ? `\n${t('mismatch')}` : ''),
+            });
         }
 
         // 3) X 官方标记的“位置可能不准确”
-        if (info.locationAccurate === false) {
-            chips.push(
-                makeChip({
-                    cls: 'xlt-chip--danger',
-                    icon: makeIcon('shield'),
-                    text: t('vpn'),
-                    title: t('vpnTip'),
-                })
-            );
+        const vpnChip = info.locationAccurate === false
+            ? makeChip({
+                cls: 'xlt-chip--danger',
+                icon: makeIcon('shield'),
+                text: t('vpn'),
+                title: t('vpnTip'),
+            })
+            : null;
+
+        const rows = [];
+        if (locChip) {
+            rows.push(vpnChip ? makeRow(locChip, vpnChip) : makeRow(locChip));
+            if (srcChip) rows.push(makeRow(srcChip));
+        } else {
+            const single = [srcChip, vpnChip].filter(Boolean);
+            if (single.length) rows.push(makeRow(...single));
         }
 
-        if (!chips.length) return false;
-        chips.forEach((c, i) => c.style.setProperty('--i', i)); // 依次渐入
-        root.replaceChildren(...chips);
+        if (!rows.length) return false;
+        root.replaceChildren(...rows);
         return true;
     }
 
@@ -1057,7 +1123,7 @@
         const prev = cardStates.get(card);
         if (prev && prev.key === key && prev.gen === hoverGeneration) {
             // 同一张卡片、同一个用户：若徽章被 React 重渲染冲掉了，补挂回去
-            if (!prev.dismissed && !prev.root.isConnected) mount(prev.root, nameAnchor, handleSpan);
+            if (prev.mounted && !prev.dismissed && !prev.root.isConnected) mount(prev.root, nameAnchor, handleSpan);
             return;
         }
 
@@ -1066,7 +1132,7 @@
         card.querySelectorAll(OWN_SEL).forEach((el) => el.remove());
 
         const root = createRoot(handleSpan, nameAnchor);
-        const state = { key, root, dismissed: false, gen: hoverGeneration };
+        const state = { key, root, dismissed: false, mounted: false, gen: hoverGeneration };
         cardStates.set(card, state);
 
         const stillValid = () => showHover && card.isConnected && cardStates.get(card) === state;
@@ -1085,6 +1151,7 @@
                     return;
                 }
                 mount(root, nameAnchor, handleSpan);
+                state.mounted = true;
                 return;
             }
 
@@ -1094,12 +1161,15 @@
                 return;
             }
 
-            // 未命中：先挂骨架屏占位（高度与最终徽章一致，不会撑动卡片）
+            // 延迟片刻再挂骨架屏，鼠标快速划过时不闪烁；总等待仍为 HOVER_DELAY
+            await sleep(HOVER_SKEL_DELAY);
+            if (!stillValid()) return;
+
             renderSkeleton(root);
             mount(root, nameAnchor, handleSpan);
+            state.mounted = true;
 
-            // 鼠标快速划过时不发请求
-            await sleep(HOVER_DELAY);
+            await sleep(Math.max(0, HOVER_DELAY - HOVER_SKEL_DELAY));
             if (!stillValid()) return root.remove();
 
             const info = await fetchAccountLocation(screenName);
@@ -1228,7 +1298,7 @@
                     const m = (a.getAttribute('href') || '').match(
                         /^\/([A-Za-z0-9_]+)(?:\/status\/\d+)?\/?(?:[?#]|$)/
                     );
-                    if (m) {
+                    if (m && !RESERVED_PATHS.has(m[1].toLowerCase())) {
                         screenName = m[1];
                         break;
                     }
@@ -1319,7 +1389,7 @@
         badge.style.setProperty('--xlt-tb-line', s.lineHeight);
         badge.style.setProperty('--xlt-tb-space', s.letterSpacing);
         badge.dataset.theme =
-            luminance(readRgb(time, [83, 100, 113])) > 0.6 ? 'dark' : 'light';
+            luminance(parseRgb(s.color, [83, 100, 113])) > 0.6 ? 'dark' : 'light';
     }
 
     function createTweetBadge(info, timeAnchor) {
@@ -1343,15 +1413,6 @@
         sep.setAttribute('aria-hidden', 'true');
         sep.textContent = '·';
         badge.appendChild(sep);
-
-        // 原生风格：有国旗字体时显示国旗，否则不插入会突兀的 CH 小方块
-        if (code && flagSupported()) {
-            const flag = document.createElement('span');
-            flag.className = 'xlt-tb-flag';
-            flag.setAttribute('aria-hidden', 'true');
-            flag.textContent = flagEmoji(code);
-            badge.appendChild(flag);
-        }
 
         const label = document.createElement('span');
         label.className = 'xlt-tb-label';
@@ -1432,26 +1493,42 @@
         return best;
     }
 
+    function hasConnectedHeader(item) {
+        for (const h of item.headers) {
+            if (h.isConnected) return true;
+        }
+        return false;
+    }
+
     // 取下一个要处理的条目：已有缓存的立即处理；否则选离视口中线最近的；顺手清理已滚走的
     function takeNextTweetItem() {
         const alive = [];
-        let best = null;
-        let bestDist = Infinity;
-
         for (const item of tweetQueue) {
+            if (!hasConnectedHeader(item)) {
+                tweetQueued.delete(item.key);
+                continue;
+            }
             if (getCached(item.key)) {
                 tweetQueue.splice(tweetQueue.indexOf(item), 1);
                 return item;
             }
-            const d = tweetDistance(item);
-            if (d === Infinity) {
-                tweetQueued.delete(item.key);
-                continue;
-            }
             alive.push(item);
-            if (d < bestDist) {
-                bestDist = d;
-                best = item;
+        }
+
+        if (!alive.length) {
+            tweetQueue.length = 0;
+            return null;
+        }
+
+        let best = alive[0];
+        if (alive.length > 1) {
+            let bestDist = Infinity;
+            for (const item of alive) {
+                const d = tweetDistance(item);
+                if (d < bestDist) {
+                    bestDist = d;
+                    best = item;
+                }
             }
         }
 
@@ -1478,7 +1555,8 @@
                 let until = blockedUntil(item.key);
                 if (until <= Date.now()) {
                     until = Date.now() + TWEET_RETRY_DELAY;
-                    errorUntil.set(item.key, until);
+                    const prev = errorState.get(item.key);
+                    errorState.set(item.key, { count: prev ? prev.count : 1, until });
                 }
                 scheduleRescanAt(until);
             }
@@ -1594,9 +1672,10 @@
     // 切换明暗主题后，时间戳颜色会变；同步刷新已挂载徽章的颜色
     let badgeColorTimer = null;
     function refreshTweetBadgeColors() {
-        if (badgeColorTimer) return;
+        if (!showTimeline || badgeColorTimer) return;
         badgeColorTimer = setTimeout(() => {
             badgeColorTimer = null;
+            if (!showTimeline) return;
             document.querySelectorAll(TWEET_BADGE_SEL).forEach((badge) => {
                 const bm = badgeMeta.get(badge);
                 if (!bm || !bm.time || !bm.time.isConnected) return;
@@ -1607,15 +1686,32 @@
 
     function scanTweets() {
         document.querySelectorAll(USER_NAME_SEL).forEach((header) => {
+            let state = tweetStates.get(header);
+            if (
+                state &&
+                (state.done || (state.badge && state.badge.isConnected)) &&
+                state.handleEl &&
+                state.handleEl.isConnected &&
+                header.contains(state.handleEl) &&
+                state.handleEl.textContent.trim().toLowerCase() === `@${state.key}`
+            ) {
+                return;
+            }
+
             const meta = findTweetMeta(header);
             if (!meta) return;
             const key = meta.screenName.toLowerCase();
+            const handleEl =
+                meta.handleAnchor && meta.handleAnchor.textContent.trim().toLowerCase() === `@${key}`
+                    ? meta.handleAnchor
+                    : null;
 
-            let state = tweetStates.get(header);
             if (!state || state.key !== key) {
                 if (state && state.badge) state.badge.remove();
-                state = { key, badge: null, info: null, done: false };
+                state = { key, badge: null, info: null, done: false, handleEl };
                 tweetStates.set(header, state);
+            } else if (!state.handleEl && handleEl) {
+                state.handleEl = handleEl;
             }
             ensureTweetBadge(header, state, meta);
         });
@@ -1684,9 +1780,14 @@
         if (on) {
             scheduleScan();
         } else {
-            // 关闭：清空排队中的请求，移除已挂载的时间线徽章（悬浮卡不受影响）
+            // 关闭：清空排队中的请求与重扫定时器，移除已挂载的时间线徽章（悬浮卡不受影响）
             tweetQueue.length = 0;
             tweetQueued.clear();
+            if (rescanTimer) {
+                clearTimeout(rescanTimer);
+                rescanTimer = null;
+                rescanDue = 0;
+            }
             document.querySelectorAll(TWEET_BADGE_SEL).forEach((el) => el.remove());
         }
         registerMenu();
@@ -1710,8 +1811,15 @@
         });
     }
 
+    function isStyleSheetNode(node) {
+        if (!node || node.nodeType !== 1) return false;
+        if (node.tagName === 'STYLE') return true;
+        return node.tagName === 'LINK' && (node.rel || '').toLowerCase() === 'stylesheet';
+    }
+
     function init() {
-        log('归属地标注脚本启动 v0.44');
+        const ver = (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '0.45';
+        log(`归属地标注脚本启动 v${ver}`);
         injectStyles();
         registerMenu();
 
@@ -1745,16 +1853,38 @@
         mo.observe(document.body, { childList: true, subtree: true });
 
         try {
-            const themeMo = new MutationObserver(refreshTweetBadgeColors);
+            const themeMo = new MutationObserver((mutations) => {
+                if (!showTimeline) return;
+                for (const m of mutations) {
+                    if (m.type === 'attributes') {
+                        refreshTweetBadgeColors();
+                        return;
+                    }
+                    if (m.target === document.head) {
+                        for (const n of m.addedNodes) {
+                            if (isStyleSheetNode(n)) {
+                                refreshTweetBadgeColors();
+                                return;
+                            }
+                        }
+                        for (const n of m.removedNodes) {
+                            if (isStyleSheetNode(n)) {
+                                refreshTweetBadgeColors();
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
             themeMo.observe(document.documentElement, {
                 attributes: true,
-                attributeFilter: ['style', 'class'],
+                attributeFilter: ['style', 'class', 'data-theme'],
             });
             themeMo.observe(document.body, {
                 attributes: true,
-                attributeFilter: ['style', 'class'],
+                attributeFilter: ['style', 'class', 'data-theme'],
             });
-            themeMo.observe(document.head, { childList: true, subtree: true, characterData: true });
+            themeMo.observe(document.head, { childList: true });
         } catch (e) {
             // 主题观察失败不影响主功能
         }
@@ -1765,10 +1895,21 @@
             // ignore
         }
 
-        // 其他标签页改了开关时同步
+        // 其他标签页改了开关 / 缓存 / queryId / 退避状态时同步
         window.addEventListener('storage', (e) => {
             if (e.key === HOVER_KEY) applyHoverSetting(e.newValue !== '0');
             else if (e.key === TIMELINE_KEY) applyTimelineSetting(e.newValue === '1');
+            else if (e.key === CACHE_KEY) {
+                mergeSavedCache();
+                if (showTimeline) scheduleScan();
+            } else if (e.key === QUERY_ID_KEY) {
+                queryId = loadQueryId();
+            } else if (e.key === BACKOFF_KEY) {
+                const until = Number(e.newValue);
+                if (Number.isFinite(until) && until > Date.now() && until < Date.now() + 24 * 3600 * 1000) {
+                    backoffFor('其他标签页触发退避', until, true);
+                }
+            }
         });
 
         // 页面关闭 / 切到后台前，立即把防抖期内的缓存落盘
