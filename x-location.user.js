@@ -6,7 +6,7 @@
 // @supportURL   https://github.com/Noctyn/x-location/issues
 // @updateURL    https://raw.githubusercontent.com/Noctyn/x-location/main/x-location.user.js
 // @downloadURL  https://raw.githubusercontent.com/Noctyn/x-location/main/x-location.user.js
-// @version      0.45
+// @version      0.46
 // @description  悬浮资料卡（HoverCard）用户名下方与推文 / 引用推文时间戳旁，以原生风格徽章显示「账号所在地 / App Store 区域」
 // @author       Noctyn
 // @license      MIT
@@ -37,16 +37,22 @@
 
     const OPERATION = 'AboutAccountQuery';
     // 默认 query ID；失效（400/404）时脚本会尝试从 X 的前端 bundle 中自动发现新的
-    const DEFAULT_QUERY_ID = 'zs_jFPFT78rBpXv9Z3U2YQ';
+    const DEFAULT_QUERY_ID = 'DKYmDejxjofl1MTJnJgFfQ';
     const QUERY_ID_KEY = 'xLocQueryId_v1';
     const QUERY_ID_RECHECK = 30 * 60 * 1000;      // 上次成功发现后，两次自动发现之间的最短间隔
     const QUERY_ID_RECHECK_MISS = 5 * 60 * 1000;  // 上次未找到时的重试间隔
     const QUERY_ID_RECHECK_FLOOR = 15 * 1000;     // 页面新增懒加载 bundle 时的最短重扫间隔
     const DISCOVER_CONCURRENCY = 4;               // 自动发现时并发扫描的 bundle 数
-    const DISCOVER_MAX_BUNDLES = 32;
+    const DISCOVER_MAX_BUNDLES = 96;
 
     const AUTH_BEARER =
         'Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA';
+
+    // 2026-12 新版 x-web 的 AboutAccountQuery 必带该 Relay 内部变量（实测旧 query ID 会安全忽略）；
+    // 同源 /i/api/graphql 实测同样支持新 query ID + 该变量，无需切到跨域 api.x.com
+    const ABOUT_EXTRA_VARIABLES = {
+        '__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider': true,
+    };
 
     const CACHE_KEY = 'xLocCache_v1';
     const BACKOFF_KEY = 'xLocBackoff_v1';
@@ -66,16 +72,18 @@
     const HOVER_DELAY = 300;                     // 卡片出现后延迟多久才发请求（毫秒）
     const HOVER_SKEL_DELAY = 100;                // 悬停多久后才展示骨架屏，避免快速划过闪烁
 
-    const CARD_SEL = '[data-testid="HoverCard"]';
+    // 同时兼容旧版 client-web 与新版 x-web（Base UI portal + popover，排除菜单/列表）
+    const CARD_SEL = '[data-testid="HoverCard"], [data-base-ui-portal] [data-base-ui-focusable]:not([role="menu"]):not([role="listbox"])';
     const OWN_ATTR = 'data-x-location-hover-tag';
     const OWN_SEL = `[${OWN_ATTR}]`;
 
     // 时间线推文头部
-    const TWEET_SEL = 'article[data-testid="tweet"]';
-    const USER_NAME_SEL = '[data-testid="User-Name"]';
+    const TWEET_SEL = 'article[data-testid="tweet"], article[role="none"]';
+    const USER_NAME_SEL = '[data-testid="User-Name"], article [id$="-author"]';
+    const TWEET_TIME_SEL = 'time, a[id$="-time"]';
     const TWEET_BADGE_ATTR = 'data-xlt-tweet-badge';
     const TWEET_BADGE_SEL = `[${TWEET_BADGE_ATTR}]`;
-    const TRIGGER_SEL = [CARD_SEL, TWEET_SEL, USER_NAME_SEL, 'time'].join(',');
+    const TRIGGER_SEL = [CARD_SEL, TWEET_SEL, USER_NAME_SEL, TWEET_TIME_SEL].join(',');
     const TWEET_FETCH_INTERVAL = 600;        // 推文徽章两次「真实网络请求」的最小间隔
     const TWEET_QUEUE_LIMIT = 60;            // 队列上限（按用户计），超出时等队列排空后补扫
     const TWEET_RETRY_DELAY = 60 * 1000;     // 无数据 / 失败后的重试间隔
@@ -503,6 +511,17 @@
     async function scanBundlesForQueryId(urls) {
         const reBefore = new RegExp(`["']?queryId["']?\\s*:\\s*["']([\\w-]+)["']\\s*,\\s*["']?operationName["']?\\s*:\\s*["']${OPERATION}["']`);
         const reAfter = new RegExp(`["']?operationName["']?\\s*:\\s*["']${OPERATION}["'][^}]{0,120}?["']?queryId["']?\\s*:\\s*["']([\\w-]+)["']`);
+        // x-web 的新 bundle 为 params:{id:'...',metadata:{},name:'AboutAccountQuery',...}；
+        // 限定在当前 params 对象内（允许嵌套一层如 metadata:{}），避免跨对象误匹配
+        const fieldAtom = '(?:\\{[^{}]*\\}|[^{}])';
+        const reParamsIdFirst = new RegExp(
+            `params\\s*:\\s*\\{${fieldAtom}{0,250}?\\bid\\s*:\\s*["'\\x60]([\\w-]+)["'\\x60]` +
+            `${fieldAtom}{0,250}?\\bname\\s*:\\s*["'\\x60]${OPERATION}["'\\x60]`
+        );
+        const reParamsNameFirst = new RegExp(
+            `params\\s*:\\s*\\{${fieldAtom}{0,250}?\\bname\\s*:\\s*["'\\x60]${OPERATION}["'\\x60]` +
+            `${fieldAtom}{0,250}?\\bid\\s*:\\s*["'\\x60]([\\w-]+)["'\\x60]`
+        );
 
         let next = 0;
         let found = null;
@@ -513,7 +532,11 @@
                     // bundle 多半已在浏览器缓存中，优先走缓存
                     const res = await fetch(u, { cache: 'force-cache' });
                     const txt = await res.text();
-                    const m = txt.match(reBefore) || txt.match(reAfter);
+                    const m =
+                        txt.match(reBefore) ||
+                        txt.match(reAfter) ||
+                        txt.match(reParamsIdFirst) ||
+                        txt.match(reParamsNameFirst);
                     if (m && !found) found = m[1];
                 } catch (e) {
                     // 单个 bundle 失败不影响其余
@@ -530,7 +553,9 @@
                 ...Array.from(document.scripts, (s) => s.src),
                 ...performance.getEntriesByType('resource').map((r) => r.name),
             ]),
-        ].filter((u) => /abs\.twimg\.com\/responsive-web\/client-web[^?#]*\.js$/.test(u));
+        ].filter((u) =>
+            /abs\.twimg\.com\/(?:responsive-web\/client-web|x-web\/x-web)[^?#]*\.js$/.test(u)
+        );
 
         // main / api 包最可能包含，优先扫描
         const weight = (u) => (/\/(?:main|api)\./.test(u) ? 1 : 0);
@@ -587,10 +612,11 @@
     }
 
     async function requestAbout(screenName) {
+        const variables = { screenName, ...ABOUT_EXTRA_VARIABLES };
         const send = () =>
             fetch(
                 `${location.origin}/i/api/graphql/${queryId}/${OPERATION}` +
-                `?variables=${encodeURIComponent(JSON.stringify({ screenName }))}`,
+                `?variables=${encodeURIComponent(JSON.stringify(variables))}`,
                 { method: 'GET', credentials: 'include', headers: requestHeaders() }
             );
 
@@ -944,8 +970,8 @@
         root.setAttribute('role', 'group');
         root.setAttribute('aria-label', t('group'));
 
-        // 从卡片自身取色：显示名 = 主色，@handle = 次要色
-        const nameSpan = nameAnchor.querySelector('span') || nameAnchor;
+        // 从卡片自身取色：显示名 = 主色（新版 x-web 放在 div，旧版放在 span），@handle = 次要色
+        const nameSpan = nameAnchor.querySelector('span, div') || nameAnchor;
         const fg = readRgb(nameSpan, [15, 20, 25]);
         const mute = readRgb(handleSpan, [83, 100, 113]);
 
@@ -1075,8 +1101,8 @@
     function findDisplayNameAnchor(card, screenName) {
         const anchors = card.querySelectorAll(`a[href="/${CSS.escape(screenName)}"]`);
         for (const a of anchors) {
-            const span = a.querySelector('span');
-            if (span && !span.textContent.trim().startsWith('@')) return a;
+            const text = a.textContent.trim();
+            if (text && !text.startsWith('@')) return a;
         }
         return null;
     }
@@ -1084,13 +1110,13 @@
     // "用户名 + @handle" 的公共父容器，徽章追加在其末尾（即 @handle 下方）
     function findUsernameBlockContainer(nameAnchor, handleSpan) {
         const handleAnchor = handleSpan.closest('a') || handleSpan.parentElement;
-        if (
-            nameAnchor &&
-            handleAnchor &&
-            nameAnchor.parentElement &&
-            nameAnchor.parentElement.contains(handleAnchor)
-        ) {
-            return nameAnchor.parentElement;
+        if (!nameAnchor || !handleAnchor) return null;
+
+        // 新旧版卡片都可能有额外包装层，取同时包含显示名与 @handle 的最近祖先
+        let parent = nameAnchor.parentElement;
+        for (let depth = 0; parent && parent !== document.body && depth < 8; depth++) {
+            if (parent.contains(handleAnchor)) return parent;
+            parent = parent.parentElement;
         }
         return null;
     }
@@ -1232,13 +1258,13 @@
 
     // 优先用头部里的时间；详情页的时间在正文下方的页脚里，可能离头部很远
     function findOwnTime(header) {
-        const inHeader = header.querySelector('time');
+        const inHeader = header.querySelector(TWEET_TIME_SEL);
         if (inHeader) return inHeader;
 
         // 详情页主推文：整条推文里找页脚时间，跳过引用卡片 / 嵌套头部自己的时间
         const article = header.closest(TWEET_SEL);
         if (article) {
-            for (const tm of article.querySelectorAll('time')) {
+            for (const tm of article.querySelectorAll(TWEET_TIME_SEL)) {
                 if (!(header.compareDocumentPosition(tm) & Node.DOCUMENT_POSITION_FOLLOWING)) continue;
                 const owner = tm.closest(USER_NAME_SEL);
                 if (!owner || owner === header) return tm;
@@ -1250,7 +1276,7 @@
         let scope = header.parentElement;
         for (let depth = 0; scope && scope !== document.body && depth < 8; depth++) {
             let seen = false;
-            for (const el of scope.querySelectorAll(`${USER_NAME_SEL}, time`)) {
+            for (const el of scope.querySelectorAll(`${USER_NAME_SEL}, ${TWEET_TIME_SEL}`)) {
                 if (el === header) {
                     seen = true;
                 } else if (el.matches(USER_NAME_SEL)) {
@@ -1273,7 +1299,7 @@
             const m = (a.getAttribute('href') || '').match(/^\/([A-Za-z0-9_]+)\/status\/\d+/);
             if (!m) continue;
             screenName = m[1];
-            if (a.querySelector('time')) {
+            if (a.matches(TWEET_TIME_SEL) || a.querySelector(TWEET_TIME_SEL)) {
                 timeAnchor = a;
                 break;
             }
@@ -1341,6 +1367,14 @@
 
     // 外层可能靠 gap 也可靠子元素边距留白：保证徽章前有 4px，且不与已有 gap 叠加
     function applyTweetBadgeSpacing(badge) {
+        // 新版 x-web 的 x-middot-group 会给每个直接子元素自动加一个「·」；
+        // 这种情况下移除徽章自带的「·」，避免出现两个分隔点
+        const sep = badge.querySelector('.xlt-tb-sep');
+        if (sep) {
+            const pseudo = getComputedStyle(badge, '::before').content;
+            if (pseudo && pseudo !== 'none' && pseudo.includes('·')) sep.remove();
+        }
+
         const parent = badge.parentElement;
         let gap = 0;
         if (parent) {
@@ -1818,7 +1852,7 @@
     }
 
     function init() {
-        const ver = (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '0.45';
+        const ver = (typeof GM_info !== 'undefined' && GM_info?.script?.version) || '0.46';
         log(`归属地标注脚本启动 v${ver}`);
         injectStyles();
         registerMenu();
